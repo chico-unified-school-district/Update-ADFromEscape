@@ -4,9 +4,9 @@
   update Active Direcrtory user object attrbutes using employeeId as the foreign key.
 .DESCRIPTION
 .EXAMPLE
-.\Update-ADFromEscape.ps1 -DomainController DC1.our.org -ADCredential $adCredObj -SearchBase 'OU=Employees,DC=our,DC=org' -SQLServer EscapeDBServer.our.org -SQLDatabase EscapeOnline -SQLCred $sqlCredObj
+.\Update-ADFromEscape.ps1 -ADCredential $adCredObj -SearchBase 'OU=Employees,DC=our,DC=org' -SQLServer EscapeDBServer.our.org -SQLDatabase EscapeOnline -SQLCred $sqlCredObj
 .EXAMPLE
-  .\Update-ADFromEscape.ps1 -DomainController DC1.our.org -ADCredential $adCredObj -SearchBase 'OU=Employees,DC=our,DC=org' -SQLServer EscapeDBServer.our.org -SQLDatabase EscapeOnline -SQLCred $sqlCredObj -WhatIf -Verbose -Debug
+  .\Update-ADFromEscape.ps1 -ADCredential $adCredObj -SearchBase 'OU=Employees,DC=our,DC=org' -SQLServer EscapeDBServer.our.org -SQLDatabase EscapeOnline -SQLCred $sqlCredObj -WhatIf -Verbose -Debug
 .INPUTS
   Common parameters are used as inputs.
 .OUTPUTS
@@ -15,7 +15,6 @@
 
 [cmdletbinding()]
 param (
- [Parameter(Mandatory = $True)][string[]]$DomainControllers,
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$ADCredential,
  [Parameter(Mandatory = $True)][Alias('SearchBase')][string]$ActiveDirectorySearchBase,
  [Parameter(Mandatory = $True)][string]$EmployeeServer,
@@ -32,24 +31,12 @@ param (
 )
 
 function Clear-ADExpireDate {
+ param([pscredential]$cred)
  process {
   if (!$_.clearExpiration) { return $_ }
   Write-Host ('{0},{1},Clearing AD account expiration date' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f DarkCyan
-  Set-ADUser -Identity $_.ad.ObjectGUID -AccountExpirationDate $null -Confirm:$false -WhatIf:$WhatIf
+  Set-ADUser -Identity $_.ad.ObjectGUID -AccountExpirationDate $null -Confirm:$false -WhatIf:$WhatIf -Credential $cred
   $_
- }
-}
-
-function Enable-ADAccount {
- process {
-  # Enabling accounts is a sensitive action.
-  if ($_.ad.Enabled) { return $_ }
-  if ($_.staleSub) {
-   Write-Host ('{0},{1},Stale Sub account detected. Skipping enable.' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f Yellow
-   return $_
-  }
-  Write-Host ('{0},{1}' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f Green
-  Set-ADUser -Identity $_.ad.ObjectGUID -Enabled:$true -WhatIf:$WhatIf
  }
 }
 
@@ -79,19 +66,25 @@ function New-Obj {
  }
 }
 
-function Set-ADData ($ou, $properties) {
+function Set-PropAd ($ou, $properties, [pscredential]$cred) {
  begin {
-  $adData = Get-ADUser -Filter "EmployeeId -like '*' -and Mail -like '*@*'" -SearchBase $ou -Properties $properties
+  $params = @{
+   Filter     = "EmployeeId -like '*' -and Mail -like '*@*'"
+   SearchBase = $ou
+   Properties = $properties
+   Credential = $cred
+  }
+  $adData = Get-ADUser @params | Group-Object -Property EmployeeId -AsHashTable -AsString
  }
  process {
   $empId = $_.emp.EmpId
-  $_.ad = $adData.Where({ $_.EmployeeId -eq $empId })
+  $_.ad = $adData[$empId]
   if (!$_.ad) { return }
   $_
  }
 }
 
-function Set-ClearExpiration {
+function Set-PropClearExpiration {
  process {
   $_.clearExpiration = switch ($_) {
    { $_.ad.AccountExpirationDate -isnot [datetime] } { break } # No need to clear empty value
@@ -103,7 +96,7 @@ function Set-ClearExpiration {
  }
 }
 
-function Set-ADDescription {
+function Set-PropDesc {
  process {
   if ($_.staleSub) { return $_ }
   $jobData = (($_.site.siteAbbrv + ' ' + $_.jobDesc) -replace '\s+', ' ')
@@ -116,14 +109,14 @@ function Set-ADDescription {
  }
 }
 
-function Set-JobDescription {
+function Set-PropJobDesc {
  process {
   $_.jobDesc = if ($_.emp.JobClassDescr) { $_.emp.JobClassDescr } else { $_.emp.JobCategoryDescr }
   $_
  }
 }
 
-function Set-PropertyListData {
+function Set-PropPropertyList {
  begin {
   function Remove-ExtraSpaces ($string) { $string -replace '\s+', ' ' }
   function Test-Null ($obj) { if ($obj -match '[A-Za-z0-9]') { $obj.Trim() } else { $null } }
@@ -151,7 +144,7 @@ function Set-PropertyListData {
  }
 }
 
-function Set-SiteData ($instance, $table) {
+function Set-PropSite ($instance, $table) {
  begin {
   $sql = 'SELECT * FROM {0}' -f $table
   $siteData = New-SqlOperation -Server $instance -Query $sql | ConvertTo-Csv | ConvertFrom-Csv
@@ -166,7 +159,7 @@ function Set-SiteData ($instance, $table) {
  }
 }
 
-function Set-StaleSubStatus ([int]$months) {
+function Set-PropStaleSub ([int]$months) {
  begin { $cutOffDate = (Get-Date).AddMonths(-$months) }
  process {
   if ($_.emp.EmploymentStatusCode -notmatch 'S') { return $_ } # Skip non-subs
@@ -176,7 +169,7 @@ function Set-StaleSubStatus ([int]$months) {
  }
 }
 
-function Set-UserInfo {
+function Set-PropUserInfo {
  process {
   $str = $_.emp.EmpId + ',' + $_.emp.NameLast + ',' + $_.emp.NameFirst + ',' +
   $_.emp.EmailWork + ',' + $_.emp.EmploymentStatusDescr + ',' + $_.emp.EmploymentStatusCode
@@ -210,7 +203,22 @@ function Skip-Ids ([int[]]$ids) {
  }
 }
 
+function Update-AccountEnable {
+ param([pscredential]$cred)
+ process {
+  # Enabling accounts is a sensitive action.
+  if ($_.ad.Enabled) { return $_ }
+  if ($_.staleSub) {
+   Write-Host ('{0},{1},Stale Sub account detected. Skipping enable.' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f Yellow
+   return $_
+  }
+  Write-Host ('{0},{1}' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f Green
+  Set-ADUser -Identity $_.ad.ObjectGUID -Enabled:$true -WhatIf:$WhatIf -Credential $cred
+ }
+}
+
 function Update-ADAttributes {
+ param([pscredential]$cred)
  begin {
   $clearProps = 'extensionAttribute1' # Only clear these attributes when cleared in Escape. Added by request.
   function skipAttribute ($adObj, $attribName) {
@@ -235,12 +243,12 @@ function Update-ADAttributes {
    $msgVars = $MyInvocation.MyCommand.Name, $_.userInfo, $propName, $_.ad.$propName, $propValue
    if ($propValue) {
     Write-Host ('{0},{1},{2},[{3}] => [{4}]' -f $msgVars) -Fore Blue
-    Set-ADUser -Identity $_.ad.ObjectGUID -Replace @{$propName = $propValue } -WhatIf:$WhatIf
+    Set-ADUser -Identity $_.ad.ObjectGUID -Replace @{$propName = $propValue } -WhatIf:$WhatIf -Credential $cred
    }
    else {
     if ($clearProps -notcontains $propName) { continue } # Only clear properties that are in the $clearProps list. This prevents accidental clearing of AD attributes.
     Write-Host ('{0},{1},{2},[{3}] => [{4}]' -f $msgVars) -Fore Cyan
-    Set-ADUser -Identity $_.ad.ObjectGUID -Clear $propName -WhatIf:$WhatIf
+    Set-ADUser -Identity $_.ad.ObjectGUID -Clear $propName -WhatIf:$WhatIf -Credential $cred
    }
   }
   $_
@@ -248,18 +256,17 @@ function Update-ADAttributes {
 }
 
 # =======================================================================================
-Clear-Host
+Show-BlockInfo Start
+
 Import-Module -Name CommonScriptFunctions
 Import-Module -Name dbatools -Cmdlet 'Invoke-DbaQuery', 'Set-DbatoolsConfig', 'Connect-DbaInstance', 'Disconnect-DbaInstance'
+$cmdlets = 'Get-ADUser', 'Set-ADUser', 'Rename-ADObject', 'Clear-ADAccountExpiration'
+Import-Module -Name ActiveDirectory -Cmdlet $cmdlets -WarningAction SilentlyContinue -ErrorAction Stop
 
 Show-BlockInfo main
 if ($WhatIf) { Show-TestRun }
-Clear-SessionData
 
 $gam = 'C:\GAM7\gam.exe'
-
-$cmdlets = 'Get-ADuser', 'Set-ADuser', 'Rename-ADObject', 'Clear-ADAccountExpiration'
-Connect-ADSession -DomainControllers $DomainControllers -Cmdlets $cmdLets -Credential $ADCredential
 
 $aDProperties = @(
  'AccountExpirationDate'
@@ -277,7 +284,7 @@ $aDProperties = @(
  'info'
  'initials'
  'LastLogonDate'
- 'middlename'
+ 'MiddleName'
  'physicalDeliveryOfficeName'
  'sn'
  'Title'
@@ -289,20 +296,19 @@ $intSQLInstance = Connect-DbaInstance -SqlInstance $SiteRefServer -Database $Sit
 
 Get-EmployeeData $empSQLInstance |
  New-Obj |
-  Skip-Ids $SkipPersonIds |
-   Set-UserInfo |
-    Set-ADData -ou $ActiveDirectorySearchBase -properties $aDProperties |
-     Set-SiteData $intSQLInstance $SiteRefTable |
-      Set-JobDescription |
-       Set-StaleSubStatus $GracePeriodMonths |
-        Set-ClearExpiration |
-         Set-ADDescription |
-          Set-PropertyListData |
-           Clear-ADExpireDate |
-            Update-ADAttributes |
-             Enable-ADAccount |
+  Set-PropUserInfo |
+   Skip-Ids $SkipPersonIds |
+    Set-PropAd -ou $ActiveDirectorySearchBase -properties $aDProperties -cred $ADCredential |
+     Set-PropSite $intSQLInstance $SiteRefTable |
+      Set-PropJobDesc |
+       Set-PropStaleSub $GracePeriodMonths |
+        Set-PropClearExpiration |
+         Set-PropDesc |
+          Set-PropPropertyList |
+           Clear-ADExpireDate -cred $ADCredential |
+            Update-ADAttributes -cred $ADCredential |
+             Update-AccountEnable -cred $ADCredential |
               Show-Object
 
-Clear-SessionData
 if ($WhatIf) { Show-TestRun }
 Show-BlockInfo end
