@@ -16,7 +16,7 @@
 [cmdletbinding()]
 param (
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$ADCredential,
- [Parameter(Mandatory = $True)][Alias('SearchBase')][string]$ActiveDirectorySearchBase,
+ [Parameter(Mandatory = $True)][string]$DefaultDescription,
  [Parameter(Mandatory = $True)][string]$EmployeeServer,
  [Parameter(Mandatory = $True)][string]$EmployeeDatabase,
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$EmployeeCredential,
@@ -25,6 +25,7 @@ param (
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$SiteRefCredential,
  [Parameter(Mandatory = $True)][string]$SiteRefTable,
  [Parameter(Mandatory = $True)][int]$GracePeriodMonths,
+ [string]$SiteDatabasePath = 'G:\My Drive\CUSD\Scripts\GitHub\Update-EmployeeOrgUnit\sqlite\sites.db',
  [int[]]$SkipPersonIds,
  [switch]$Wait,
  [Alias('wi')][SWITCH]$WhatIf
@@ -66,20 +67,26 @@ function New-Obj {
  }
 }
 
-function Set-PropAd ($ou, $properties, [pscredential]$cred) {
+function Set-PropAd ($properties, [pscredential]$cred) {
  begin {
+  $filter = @'
+EmployeeId -like '*' -and
+Mail -like '*@*' -and
+-not(employeeType -like '*student*')
+'@
   $params = @{
-   Filter     = "EmployeeId -like '*' -and Mail -like '*@*'"
-   SearchBase = $ou
+   Filter     = $filter
    Properties = $properties
    Credential = $cred
   }
-  $adData = Get-ADUser @params | Group-Object -Property EmployeeId -AsHashTable -AsString
+  $adData = Get-ADUser @params | Group-Object -Property EmployeeId -AsHashTable
  }
  process {
-  $empId = $_.emp.EmpId
-  $_.ad = $adData[$empId]
-  if (!$_.ad) { return }
+  $_.ad = $adData[[string]$_.emp.EmpId]
+  if (!$_.ad) {
+   Write-Host ('{0},{1},AD account not found' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f DarkRed
+   return
+  }
   $_
  }
 }
@@ -96,14 +103,14 @@ function Set-PropClearExpiration {
  }
 }
 
-function Set-PropDesc {
+function Set-PropDesc ($defaultDesc) {
  process {
   if ($_.staleSub) { return $_ }
-  $jobData = (($_.site.siteAbbrv + ' ' + $_.jobDesc) -replace '\s+', ' ')
+  $jobData = (($_.site.siteAbbrv + ' ' + $_.jobDesc) -replace '\s+', ' ').Trim()
   $_.desc = switch ($_.emp.EmploymentStatusCode) {
    { $_ -match 'S' } { 'Substitute ' + $jobData; break }
-   { $_ -match 'A' } { $jobData; break }
-   default { 'Chico Unified Employee Account' }
+   { $_ -match 'A' -and (-not [string]::IsNullOrWhiteSpace($jobData)) } { $jobData; break }
+   default { $defaultDesc }
   }
   return $_
  }
@@ -146,15 +153,17 @@ function Set-PropPropertyList {
 
 function Set-PropSite ($instance, $table) {
  begin {
-  $sql = 'SELECT * FROM {0}' -f $table
-  $siteData = New-SqlOperation -Server $instance -Query $sql | ConvertTo-Csv | ConvertFrom-Csv
-  # Write-Verbose ($MyInvocation.MyCommand.Name, $siteData | Out-String)s
+  $sql = "SELECT * from $table"
+  $siteData = New-SqlOperation -Server $instance -Query $sql |
+   ConvertTo-Csv |
+    ConvertFrom-Csv |
+     Group-Object -Property { [int]$_.SiteCode } -AsHashTable
  }
  process {
   if ($_.emp.SiteId -notmatch '\d') { return $_ }
-  $siteId = $_.emp.SiteId
-  $_.site = $siteData.Where({ [int]$_.SiteCode -eq [int]$siteId })
-  if (!$_.site) { Write-Host ('{0},{1},Site not found for SiteId {2}' -f $MyInvocation.MyCommand.Name, $_.userInfo, $siteId) -f Red }
+  $_.site = $siteData[[int]$_.emp.SiteId]
+  $msg = $MyInvocation.MyCommand.Name, $_.userInfo, $_.emp.SiteId
+  if (!$_.site) { Write-Host ('{0},{1},Site not found for SiteId {2}' -f $msg) -f DarkRed }
   $_
  }
 }
@@ -171,7 +180,7 @@ function Set-PropStaleSub ([int]$months) {
 
 function Set-PropUserInfo {
  process {
-  $str = $_.emp.EmpId + ',' + $_.emp.NameLast + ',' + $_.emp.NameFirst + ',' +
+  $str = $_.emp.EmpId + ',' + $_.emp.SiteId + ',' + $_.emp.NameLast + ',' + $_.emp.NameFirst + ',' +
   $_.emp.EmailWork + ',' + $_.emp.EmploymentStatusDescr + ',' + $_.emp.EmploymentStatusCode
   $_.userInfo = '[' + $str.trim() + ']'
   $_
@@ -294,16 +303,16 @@ $aDProperties = @(
 $empSQLInstance = Connect-DbaInstance -SqlInstance $EmployeeServer -Database $EmployeeDatabase -SqlCredential $EmployeeCredential
 $intSQLInstance = Connect-DbaInstance -SqlInstance $SiteRefServer -Database $SiteRefDatabase -SqlCredential $SiteRefCredential
 
-Get-EmployeeData $empSQLInstance |
+Get-EmployeeData -instance $empSQLInstance |
  New-Obj |
   Set-PropUserInfo |
-   Skip-Ids $SkipPersonIds |
-    Set-PropAd -ou $ActiveDirectorySearchBase -properties $aDProperties -cred $ADCredential |
-     Set-PropSite $intSQLInstance $SiteRefTable |
+   Skip-Ids -ids $SkipPersonIds |
+    Set-PropAd -properties $aDProperties -cred $ADCredential |
+     Set-PropSite -instance $intSQLInstance -table $SiteRefTable |
       Set-PropJobDesc |
        Set-PropStaleSub $GracePeriodMonths |
         Set-PropClearExpiration |
-         Set-PropDesc |
+         Set-PropDesc -defaultDesc $DefaultDescription |
           Set-PropPropertyList |
            Clear-ADExpireDate -cred $ADCredential |
             Update-ADAttributes -cred $ADCredential |

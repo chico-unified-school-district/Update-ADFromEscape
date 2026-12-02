@@ -1,6 +1,6 @@
 SELECT
-  -- If NameFirstPreferred is present then use this as first name
     EmpId
+  -- If NameFirstPreferred is present then use this as first name
   ,CASE
      WHEN NameFirstPreferred <> ''
       THEN NameFirstPreferred
@@ -26,8 +26,8 @@ SELECT
     , PersonTypeId
 FROM vwHREmploymentList
 WHERE
-  -- EmploymentStatusCode NOT IN ('R','T','I','X','L','W')
-  EmploymentStatusCode IN ('A','S')
-   AND DateTimeEdited >= DATEADD(day,-60, GETDATE())
+EmploymentStatusCode IN ('A','S')
+   -- EmploymentStatusIsActive = 1
+   AND DateTimeEdited >= DATEADD(day,-30, GETDATE())
    -- AND EmpID IN (000000) -- For testing
-ORDER BY EmpId;
+ORDER BY BargUnitID;
