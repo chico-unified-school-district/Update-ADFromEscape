@@ -16,7 +16,6 @@
 [cmdletbinding()]
 param (
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$ADCredential,
- [Parameter(Mandatory = $True)][string]$DefaultDescription,
  [Parameter(Mandatory = $True)][string]$EmployeeServer,
  [Parameter(Mandatory = $True)][string]$EmployeeDatabase,
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$EmployeeCredential,
@@ -25,7 +24,7 @@ param (
  [Parameter(Mandatory = $True)][System.Management.Automation.PSCredential]$SiteRefCredential,
  [Parameter(Mandatory = $True)][string]$SiteRefTable,
  [Parameter(Mandatory = $True)][int]$GracePeriodMonths,
- [string]$SiteDatabasePath = 'G:\My Drive\CUSD\Scripts\GitHub\Update-EmployeeOrgUnit\sqlite\sites.db',
+ [string]$SiteDatabasePath,
  [int[]]$SkipPersonIds,
  [switch]$Wait,
  [Alias('wi')][SWITCH]$WhatIf
@@ -67,7 +66,7 @@ function New-Obj {
  }
 }
 
-function Set-PropAd ($properties, [pscredential]$cred) {
+function Set-PropAd ($props, [pscredential]$cred) {
  begin {
   $filter = @'
 EmployeeId -like '*' -and
@@ -76,7 +75,7 @@ Mail -like '*@*' -and
 '@
   $params = @{
    Filter     = $filter
-   Properties = $properties
+   Properties = $props
    Credential = $cred
   }
   $adData = Get-ADUser @params | Group-Object -Property EmployeeId -AsHashTable
@@ -84,7 +83,7 @@ Mail -like '*@*' -and
  process {
   $_.ad = $adData[[string]$_.emp.EmpId]
   if (!$_.ad) {
-   Write-Host ('{0},{1},AD account not found' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f DarkRed
+   Write-Host ('{0},{1},AD account not found' -f $MyInvocation.MyCommand.Name, $_.userInfo) -f DarkYellow
    return
   }
   $_
@@ -103,48 +102,57 @@ function Set-PropClearExpiration {
  }
 }
 
-function Set-PropDesc ($defaultDesc) {
+function Set-PropDesc {
  process {
   if ($_.staleSub) { return $_ }
-  $jobData = (($_.site.siteAbbrv + ' ' + $_.jobDesc) -replace '\s+', ' ').Trim()
-  $_.desc = switch ($_.emp.EmploymentStatusCode) {
-   { $_ -match 'S' } { 'Substitute ' + $jobData; break }
-   { $_ -match 'A' -and (-not [string]::IsNullOrWhiteSpace($jobData)) } { $jobData; break }
-   default { $defaultDesc }
-  }
-  return $_
+  $items = $_.site.siteAbbrv, $_.jobDesc
+  $_.desc = ((($items | Where-Object { $_ }) -join ' ') -replace '\s+', ' ').Trim()
+  $_
  }
 }
 
 function Set-PropJobDesc {
  process {
-  $_.jobDesc = if ($_.emp.JobClassDescr) { $_.emp.JobClassDescr } else { $_.emp.JobCategoryDescr }
+  $_.jobDesc = if ((-not [string]::IsNullOrWhiteSpace($_.emp.JobClassDescr))) { $_.emp.JobClassDescr }
+  elseif ((-not [string]::IsNullOrWhiteSpace($_.emp.JobCategoryDescr))) { $_.emp.JobCategoryDescr }
+  else {
+   $a = $_.emp.PersonTypeDescr
+   $b = $_.emp.EmploymentTypeDescr
+   $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   (($a, $b) -split '\s+' | Where-Object { $_ -and $seen.Add($_) }) -join ' '
+  }
   $_
  }
 }
 
 function Set-PropPropertyList {
  begin {
-  function Remove-ExtraSpaces ($string) { $string -replace '\s+', ' ' }
-  function Test-Null ($obj) { if ($obj -match '[A-Za-z0-9]') { $obj.Trim() } else { $null } }
+  function Format-Text ([string]$text) {
+   if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+   ($text -replace '\s+', ' ').Trim()
+  }
  }
  process {
-  $initials = if ($_.emp.NameMiddle -match '\w') { $_.emp.NameMiddle.SubString(0, 1) }
-  $deptNum = if ($_.emp.SiteId -match '\d') { [int]$_.emp.SiteId } else { 999 }
+  $middleName = Format-Text $_.emp.NameMiddle
+  $initials = if ($middleName) { $middleName.Substring(0, 1) }
+  $deptNum = 0
+  if (-not [int]::TryParse([string]$_.emp.SiteId, [ref]$deptNum)) {
+   $deptNum = 999
+  }
   $_.propertyList = [PSCustomObject]@{
    Company                    = 'Chico Unified School District'
-   Department                 = Test-Null $_.emp.JobCategoryDescr
+   Department                 = Format-Text $_.emp.JobCategoryDescr
    departmentNumber           = $deptNum
-   Description                = Test-Null $_.desc
-   extensionAttribute1        = Test-Null $_.emp.BargUnitID
+   Description                = Format-Text $_.desc
+   extensionAttribute1        = Format-Text $_.emp.BargUnitID
    extensionAttribute2        = $deptNum
    employeeType               = $_.emp.EmploymentStatusCode.Trim()
-   GivenName                  = Remove-ExtraSpaces $_.emp.NameFirst
+   GivenName                  = Format-Text $_.emp.NameFirst
    initials                   = $initials
-   middleName                 = Test-Null (Remove-ExtraSpaces $_.emp.NameMiddle)
-   physicalDeliveryOfficeName = Test-Null $_.site.SiteDesc
-   sn                         = Remove-ExtraSpaces $_.emp.NameLast
-   Title                      = Test-Null $_.emp.JobClassDescr
+   middleName                 = $middleName
+   physicalDeliveryOfficeName = Format-Text $_.site.SiteDesc
+   sn                         = Format-Text $_.emp.NameLast
+   Title                      = Format-Text $_.emp.JobClassDescr
   }
   # Write-Verbose ($MyInvocation.MyCommand.name, $_ | Out-String)
   $_
@@ -160,10 +168,8 @@ function Set-PropSite ($instance, $table) {
      Group-Object -Property { [int]$_.SiteCode } -AsHashTable
  }
  process {
-  if ($_.emp.SiteId -notmatch '\d') { return $_ }
   $_.site = $siteData[[int]$_.emp.SiteId]
-  $msg = $MyInvocation.MyCommand.Name, $_.userInfo, $_.emp.SiteId
-  if (!$_.site) { Write-Host ('{0},{1},Site not found for SiteId {2}' -f $msg) -f DarkRed }
+  if (!$_.site) { $_.site = @{siteAbbrv = 'CUSD' } }
   $_
  }
 }
@@ -306,18 +312,17 @@ $intSQLInstance = Connect-DbaInstance -SqlInstance $SiteRefServer -Database $Sit
 Get-EmployeeData -instance $empSQLInstance |
  New-Obj |
   Set-PropUserInfo |
-   Skip-Ids -ids $SkipPersonIds |
-    Set-PropAd -properties $aDProperties -cred $ADCredential |
-     Set-PropSite -instance $intSQLInstance -table $SiteRefTable |
-      Set-PropJobDesc |
-       Set-PropStaleSub $GracePeriodMonths |
-        Set-PropClearExpiration |
-         Set-PropDesc -defaultDesc $DefaultDescription |
-          Set-PropPropertyList |
-           Clear-ADExpireDate -cred $ADCredential |
-            Update-ADAttributes -cred $ADCredential |
-             Update-AccountEnable -cred $ADCredential |
-              Show-Object
+   Set-PropAd -props $aDProperties -cred $ADCredential |
+    Set-PropSite -instance $intSQLInstance -table $SiteRefTable |
+     Set-PropJobDesc |
+      Set-PropStaleSub -months $GracePeriodMonths |
+       Set-PropClearExpiration |
+        Set-PropDesc -defaultDesc $DefaultDescription |
+         Set-PropPropertyList |
+          Clear-ADExpireDate -cred $ADCredential |
+           Update-ADAttributes -cred $ADCredential |
+            Update-AccountEnable -cred $ADCredential |
+             Show-Object
 
 if ($WhatIf) { Show-TestRun }
 Show-BlockInfo end
