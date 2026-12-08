@@ -16,7 +16,7 @@ SELECT
     , EmploymentStatusDescr
     , EmploymentStatusCode
     , EmploymentTypeCode
-    ,EmploymentTypeDescr
+    , EmploymentTypeDescr
     , PersonTypeDescr
 		, (CASE
 		WHEN NameFirstPreferred <> ''
@@ -30,8 +30,6 @@ FROM vwHREmploymentList
 WHERE
  -- EmploymentStatusCode IN ('A','S')
    EmploymentStatusIsActive = 1
-   AND BargUnitId = ''
-   -- AND DateTimeEdited >= DATEADD(day,-60, GETDATE())
-   -- AND empid in (1459,19003,18109,10274,18985,19018,19008,10274)
+   AND DateTimeEdited >= DATEADD(day,-10, GETDATE())
    -- AND EmpID IN (000000) -- For testing
 ORDER BY EmpId;

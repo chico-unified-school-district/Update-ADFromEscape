@@ -30,6 +30,12 @@ param (
  [Alias('wi')][SWITCH]$WhatIf
 )
 
+Import-Module -Name CommonScriptFunctions
+Import-Module -Name dbatools -Cmdlet 'Invoke-DbaQuery', 'Set-DbatoolsConfig', 'Connect-DbaInstance', 'Disconnect-DbaInstance'
+$cmdlets = 'Get-ADUser', 'Set-ADUser', 'Rename-ADObject', 'Clear-ADAccountExpiration'
+Import-Module -Name ActiveDirectory -Cmdlet $cmdlets -WarningAction SilentlyContinue -ErrorAction Stop
+Show-BlockInfo Start
+# ========================================================================================
 function Clear-ADExpireDate {
  param([pscredential]$cred)
  process {
@@ -46,6 +52,29 @@ function Get-EmployeeData ($instance) {
  Write-Host ('{0},Count: {1}' -f $MyInvocation.MyCommand.Name, @($data).count) -f Green
  if ($WhatIf) { Start-Sleep -Seconds 2 } # A slight pause on test runs to allow time to read the count before processing begins.
  $data
+}
+
+function Limit-UserProcessing {
+ begin {
+  $starts = @()
+ }
+ process {
+  while ($starts.Count -ge 100) {
+   $elapsed = ((Get-Date) - $starts[0]).TotalSeconds
+   if ($elapsed -ge 3600) {
+    $starts = @($starts | Select-Object -Skip 1)
+   }
+   else {
+    'Waiting for 1 hour to elapse before processing more users. Elapsed time: {0:N2} seconds' -f $elapsed | Write-Host -ForegroundColor Yellow
+    Write-Host ('{0},Count: {1}' -f $MyInvocation.MyCommand.Name, $starts.Count) -f Yellow
+    Write-Host ('{0},Elapsed: {1:N2} seconds' -f $MyInvocation.MyCommand.Name, $elapsed) -f Yellow
+    Write-Host ('{0},Sleeping for {1:N2} seconds' -f $MyInvocation.MyCommand.Name, ([int](3600 - $elapsed) + 1)) -f Yellow
+    Start-Sleep -Seconds ([int](3600 - $elapsed) + 1)
+   }
+  }
+  $starts += Get-Date
+  $_
+ }
 }
 
 function New-Obj {
@@ -271,12 +300,6 @@ function Update-ADAttributes {
 }
 
 # =======================================================================================
-Show-BlockInfo Start
-
-Import-Module -Name CommonScriptFunctions
-Import-Module -Name dbatools -Cmdlet 'Invoke-DbaQuery', 'Set-DbatoolsConfig', 'Connect-DbaInstance', 'Disconnect-DbaInstance'
-$cmdlets = 'Get-ADUser', 'Set-ADUser', 'Rename-ADObject', 'Clear-ADAccountExpiration'
-Import-Module -Name ActiveDirectory -Cmdlet $cmdlets -WarningAction SilentlyContinue -ErrorAction Stop
 
 Show-BlockInfo main
 if ($WhatIf) { Show-TestRun }
@@ -319,6 +342,7 @@ Get-EmployeeData -instance $empSQLInstance |
        Set-PropClearExpiration |
         Set-PropDesc -defaultDesc $DefaultDescription |
          Set-PropPropertyList |
+          # Limit-UserProcessing |
           Clear-ADExpireDate -cred $ADCredential |
            Update-ADAttributes -cred $ADCredential |
             Update-AccountEnable -cred $ADCredential |
